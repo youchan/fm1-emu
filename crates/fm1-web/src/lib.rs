@@ -583,6 +583,89 @@ pub extern "C" fn fm1_cpu1_fault() -> u32 {
     machine().map_or(0, |m| m.soc.cpu1_fault.is_some() as u32)
 }
 
+// ---------------------------------------------------------------- USB CDC console (no audio)
+//
+// For a firmware the page drives by wall time rather than by the audio device (a console
+// firmware such as picoruby-fm1's R2P2 shell): `fm1_step` runs it, the CDC-ACM console's
+// bytes go in with `fm1_cdc_send` and come out with `fm1_cdc_take` / `fm1_text`.
+
+/// The last text an export handed out (`fm1_cdc_take`, `fm1_halt_reason`), read at `fm1_text`.
+static mut TEXT: Vec<u8> = Vec::new();
+
+/// A USB cable from the machine to the page (the host): the device enumerates, and a CDC-ACM
+/// function in its configuration is opened as a terminal program would.
+#[no_mangle]
+pub extern "C" fn fm1_usb_plug() {
+    if let Some(m) = machine() {
+        m.soc.usb_plug();
+    }
+}
+
+/// Run cpu0 for up to `insns` instructions (in 20k chunks), handing nothing to the audio device:
+/// the I2S output is dropped. Returns 1 once the machine has halted (`fm1_halt_reason`), else 0.
+#[no_mangle]
+pub extern "C" fn fm1_step(insns: u32) -> u32 {
+    let Some(m) = machine() else { return 1 };
+    m.started = true;
+    let mut spent = 0u32;
+    while spent < insns && m.halted().is_none() {
+        let k = (insns - spent).min(20_000);
+        let _ = m.run(k);
+        spent += k;
+        m.m.soc.periph.audio.clear();
+    }
+    unsafe { INSNS += spent as u64 };
+    m.halted().is_some() as u32
+}
+
+/// 1 while the device's CDC-ACM console is open (enumerated, SET_CONTROL_LINE_STATE done).
+#[no_mangle]
+pub extern "C" fn fm1_cdc_connected() -> u32 {
+    machine().is_some_and(|m| m.soc.usb.cdc_connected()) as u32
+}
+
+/// Bytes typed at the console, to the device. `ptr` is from `fm1_alloc(len)`, taken over here.
+///
+/// # Safety
+/// As `fm1_boot`.
+#[no_mangle]
+pub unsafe extern "C" fn fm1_cdc_send(ptr: *mut u8, len: u32) {
+    // SAFETY: ptr/len come from fm1_alloc and JS filled them.
+    let bytes = unsafe { Vec::from_raw_parts(ptr, len as usize, len as usize) };
+    if let Some(m) = machine() {
+        m.soc.usb.cdc_send(&bytes);
+    }
+}
+
+/// The console output since the last call: its length, the bytes at `fm1_text`.
+#[no_mangle]
+#[allow(static_mut_refs)]
+pub extern "C" fn fm1_cdc_take() -> u32 {
+    let out = machine().map(|m| m.soc.usb.cdc_take()).unwrap_or_default();
+    unsafe {
+        TEXT = out;
+        TEXT.len() as u32
+    }
+}
+
+/// Why the machine halted (UTF-8): its length, the bytes at `fm1_text`; 0 while it runs.
+#[no_mangle]
+#[allow(static_mut_refs)]
+pub extern "C" fn fm1_halt_reason() -> u32 {
+    let why = machine().and_then(|m| m.halted().map(|s| s.as_bytes().to_vec())).unwrap_or_default();
+    unsafe {
+        TEXT = why;
+        TEXT.len() as u32
+    }
+}
+
+/// The bytes the last `fm1_cdc_take` / `fm1_halt_reason` handed out.
+#[no_mangle]
+#[allow(static_mut_refs)]
+pub extern "C" fn fm1_text() -> *const u8 {
+    unsafe { TEXT.as_ptr() }
+}
+
 // ---------------------------------------------------------------- the front panel (page side)
 
 static mut PANEL_THEME_ID: u32 = 0;
